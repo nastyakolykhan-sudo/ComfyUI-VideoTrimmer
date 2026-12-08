@@ -17,6 +17,11 @@ from comfy_execution.graph_utils import ExecutionBlocker
 from .video_trimmer import VideoFromFile, _probe, _window
 
 try:
+    import cv2  # optical-flow in-between frames when a replacement is re-timed; without it, frames are blended
+except ImportError:
+    cv2 = None
+
+try:
     from comfy_api.latest import InputImpl, Types
     VideoFromComponents = InputImpl.VideoFromComponents
     VideoComponents = Types.VideoComponents
@@ -947,7 +952,10 @@ class JoinScenes:
                                                          "count taken from the replacement's start, matched by time when "
                                                          "the frame rates differ, so padding (Pad Video) and any extra "
                                                          "length are dropped. stretch: the replacement's whole length is "
-                                                         "squeezed or stretched onto the scene."}),
+                                                         "squeezed or stretched onto the scene. Either way, frames that "
+                                                         "fall between the replacement's own (another frame rate, or "
+                                                         "frames the model held) are made from optical flow, so motion "
+                                                         "stays as even as the source's."}),
             },
             "optional": {
                 "replacements": ("VIDEO", {"lazy": True,
@@ -1188,11 +1196,146 @@ def _source_audio(path):
     return result
 
 
-def _fit(images, n, height, width, index, fps, src_fps, mode):
-    """A replacement as n frames of height x width at fps (nearest frame in time, area/bicubic resize).
+FLOW_WIDTH = 960      # optical flow is computed at up to this width
+FLOW_MAX_RESIDUAL = 8.0   # mean grey error (0-255) left after warping one frame onto the other: above it the two
+                          # are not one moving picture (a cut inside the clip), so the nearest real frame is used
+SNAP = 0.02           # a position this close to a real frame takes that frame as it is
 
-    time: frame k of the scene takes the replacement's frame at the same time from its start.
+
+class _Flow:
+    """DIS optical flow between two frames (uint8 RGB), and the frame at a share t of the way from a to b."""
+
+    def __init__(self, W, H):
+        self.W, self.H = W, H
+        self.w = min(FLOW_WIDTH, W)
+        self.h = max(8, int(round(H * self.w / W)))
+        self.dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+        self.gx, self.gy = np.meshgrid(np.arange(W, dtype=np.float32), np.arange(H, dtype=np.float32))
+
+    def _grey(self, a):
+        return cv2.resize(cv2.cvtColor(a, cv2.COLOR_RGB2GRAY), (self.w, self.h), interpolation=cv2.INTER_AREA)
+
+    def pair(self, a, b):
+        """Both flows a->b and b->a at full size, and whether the flow fails to explain b from a (a cut)."""
+        ga, gb = self._grey(a), self._grey(b)
+        fab, fba = self.dis.calc(ga, gb, None), self.dis.calc(gb, ga, None)
+        gx, gy = np.meshgrid(np.arange(self.w, dtype=np.float32), np.arange(self.h, dtype=np.float32))
+        warped = cv2.remap(ga, gx + fba[..., 0], gy + fba[..., 1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        fast = float(np.abs(warped.astype(np.float32) - gb.astype(np.float32)).mean()) > FLOW_MAX_RESIDUAL
+        s = self.W / self.w
+        return (cv2.resize(fab, (self.W, self.H)) * s, cv2.resize(fba, (self.W, self.H)) * s), fast
+
+    def between(self, a, b, flows, t):
+        fab, fba = flows
+        t = np.float32(t)
+        wa = cv2.remap(a, self.gx - t * fab[..., 0], self.gy - t * fab[..., 1], cv2.INTER_LINEAR,
+                       borderMode=cv2.BORDER_REPLICATE)
+        wb = cv2.remap(b, self.gx - (1 - t) * fba[..., 0], self.gy - (1 - t) * fba[..., 1], cv2.INTER_LINEAR,
+                       borderMode=cv2.BORDER_REPLICATE)
+        return (1 - t) * wa.astype(np.float32) + t * wb.astype(np.float32)
+
+
+CADENCE_WINDOW = 6       # steps on each side over which a clip's own speed is measured (median)
+CADENCE_MIN_MOTION = 1.5 # below this mean grey change (0-255, 160 px wide) the picture is still: timing kept
+CADENCE_MAX_STEP = 2.5   # one step counts as at most this many frames of motion (a cut inside the clip)
+CADENCE_HOLD = 0.2       # a step below this share of the clip's speed is a held frame (left out, rebuilt)
+
+
+def _cadence(images):
+    """Where each frame of a clip really sits in time, in frames, from how far the picture moves at each step.
+
+    Video models do not always space their frames evenly: Wan 3.0 freezes for two or three frames and then jumps
+    ahead, in the same places in every clip. Measured against the clip's own speed around it, a step that moves
+    half as far counts as half a frame, a held frame as none; the total length is kept. Still parts keep their
+    timing, and a clip that never holds a frame is left as it is. Returns (times, held frames).
+    """
+    m = images.shape[0]
+    if m < 4:
+        return list(range(m)), []
+    w = 160
+    h = max(1, int(round(images.shape[1] * w / images.shape[2])))
+    g = torch.nn.functional.interpolate(images.movedim(-1, 1).float().mean(1, keepdim=True), size=(h, w),
+                                        mode="area")[:, 0] * 255
+    d = (g[1:] - g[:-1]).abs().mean(dim=(1, 2))
+    inc = []
+    for i in range(len(d)):
+        speed = float(d[max(0, i - CADENCE_WINDOW):i + CADENCE_WINDOW + 1].median())
+        inc.append(1.0 if speed < CADENCE_MIN_MOTION else min(float(d[i]) / speed, CADENCE_MAX_STEP))
+    held = [i + 1 for i, x in enumerate(inc) if x < CADENCE_HOLD]
+    if not held:  # evenly spaced (a clip that never holds a frame): keep every frame as it is
+        return list(range(m)), []
+    total = sum(inc)
+    times, t = [0.0], 0.0
+    for x in inc:
+        t += x * (m - 1) / total
+        times.append(t)
+    return times, held
+
+
+def _retime(images, positions, times=None, keep=None):
+    """Frames of `images` at fractional positions in time (in frames of the clip).
+
+    times: where each frame really sits (default its own number, see _cadence); keep: the frames to use (default
+    all; a held frame left out is rebuilt from the frames around it). A position on a frame takes it unchanged.
+    One between two frames is made from optical flow between them (both ways, weighted by distance), so a clip at
+    another frame rate, or with unevenly spaced frames, plays as smoothly as the source instead of repeating or
+    skipping frames. Where the flow cannot explain one frame from the other (a cut inside the clip), or OpenCV is
+    missing, the nearest frame is used. Returns (frames, note).
+    """
+    m = images.shape[0]
+    times = list(range(m)) if times is None else times
+    keep = list(range(m)) if keep is None else keep
+    out, flow, pairs = [], None, {}
+    made = nearest = 0
+    j = 0
+    for p in positions:
+        while j + 1 < len(keep) and times[keep[j + 1]] <= p + 1e-9:
+            j += 1
+        i0 = keep[j]
+        if j + 1 >= len(keep) or p - times[i0] < SNAP:
+            out.append(images[i0])
+            continue
+        i1 = keep[j + 1]
+        t = (p - times[i0]) / max(times[i1] - times[i0], 1e-6)
+        if t < SNAP:
+            out.append(images[i0])
+            continue
+        if t > 1 - SNAP:
+            out.append(images[i1])
+            continue
+        if cv2 is None:
+            out.append(images[i0] if t < 0.5 else images[i1])
+            nearest += 1
+            continue
+        a = images[i0].clamp(0, 1).mul(255).round().byte().cpu().numpy()
+        b = images[i1].clamp(0, 1).mul(255).round().byte().cpu().numpy()
+        if flow is None:
+            flow = _Flow(a.shape[1], a.shape[0])
+        if i0 not in pairs:
+            pairs = {i0: flow.pair(a, b)}  # positions only move forward: keep one pair
+        flows, fast = pairs[i0]
+        if fast:
+            out.append(images[i0] if t < 0.5 else images[i1])
+            nearest += 1
+            continue
+        mid = flow.between(a, b, flows, t)
+        out.append(torch.from_numpy(mid / 255.0).to(images.dtype))
+        made += 1
+    notes = []
+    if made:
+        notes.append(f"{made} in-between frames from optical flow")
+    if nearest:
+        notes.append(f"{nearest} nearest frames ({'cut inside the clip' if cv2 is not None else 'no OpenCV'})")
+    return torch.stack(out), ", ".join(notes)
+
+
+def _fit(images, n, height, width, index, fps, src_fps, mode):
+    """A replacement as n frames of height x width at fps (area/bicubic resize).
+
+    time: frame k of the scene shows the replacement at the same time from its start.
     stretch: the replacement's whole length is mapped onto the scene.
+    Where that time falls between two of the replacement's frames (another frame rate, or a frame the model held),
+    the frame is made from optical flow between them (_retime), so motion stays as even as in the source.
     """
     note = []
     m = images.shape[0]
@@ -1200,16 +1343,22 @@ def _fit(images, n, height, width, index, fps, src_fps, mode):
         raise ValueError(f"Replacement for scene {index} has no frames.")
     if mode == "time":
         ratio = float(src_fps) / float(fps)
-        idx = torch.clamp(torch.round(torch.arange(n) * ratio).long(), max=m - 1)
+        pos = torch.arange(n, dtype=torch.float64) * ratio
         if m < round((n - 1) * ratio) + 1:
             note.append(f"{m} frames for {n}: last frame held")
         elif m != n or src_fps != fps:
             note.append(f"{m} frames at {float(src_fps):g} fps -> {n} at {float(fps):g} fps")
     else:
-        idx = torch.clamp(((torch.arange(n) + 0.5) * m / n).long(), max=m - 1)
+        pos = (torch.arange(n, dtype=torch.float64) + 0.5) * m / n - 0.5
         if m != n:
             note.append(f"{m}->{n} frames stretched")
-    images = images[idx]
+    times, held = _cadence(images)
+    if held:
+        note.append(f"{len(held)} held frames rebuilt")
+    held = set(held)
+    images, made = _retime(images, pos.clamp(0, m - 1).tolist(), times, [i for i in range(m) if i not in held])
+    if made:
+        note.append(made)
     h, w = images.shape[1], images.shape[2]
     if (h, w) != (height, width):
         if abs(w / h - width / height) > 0.01:

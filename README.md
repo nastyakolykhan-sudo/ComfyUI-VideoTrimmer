@@ -211,7 +211,17 @@ Each replacement fills exactly its scene's frame count, so the cuts stay where t
 were. `fit` = `time` (default) takes the frames from the replacement's start at the
 scene's timing: padding from Pad Video and any extra length are dropped, a different
 frame rate is matched by time, and a replacement that comes back short holds its last
-frame. `stretch` maps the replacement's whole length onto the scene. Replacements are
+frame. `stretch` maps the replacement's whole length onto the scene.
+
+Frames that fall between two of the replacement's own frames (Wan 3.0 returns 30 fps,
+Seedance 24 fps) are made from optical flow between them (OpenCV DIS, both ways), never
+repeated or skipped. Video models don't always space their frames evenly either: Wan 3.0
+freezes for two or three frames and then jumps ahead, in the same places in every clip.
+When a replacement holds frames while the picture moves, each frame is placed in time by
+how far the picture moved at that step (against the clip's own speed around it), the held
+frames are left out and rebuilt from flow, so the scene plays as evenly as the source.
+A cut inside a replacement (flow that can't explain one frame from the other) takes the
+nearest frame. Replacements are
 resized to the source's size (a different aspect ratio is stretched and noted in the
 `report`). The source audio plays under every scene.
 
