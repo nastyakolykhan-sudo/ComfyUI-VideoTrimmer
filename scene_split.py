@@ -1036,8 +1036,9 @@ class JoinScenes:
                 n = counts[i]
                 if i in swap or windows[i] is None:
                     comp = swap[i].get_components() if i in swap else scene.get_components()
+                    source = scene.get_components().images if i in swap else None
                     images, note = _fit(comp.images, n, height, width, i, fps, comp.frame_rate,
-                                        fit[0] if i in swap else "time")
+                                        fit[0] if i in swap else "time", source)
                     if note and i in swap:
                         notes.append(note)
                     for img in images:
@@ -1239,29 +1240,67 @@ CADENCE_WINDOW = 6       # steps on each side over which a clip's own speed is m
 CADENCE_MIN_MOTION = 1.5 # below this mean grey change (0-255, 160 px wide) the picture is still: timing kept
 CADENCE_MAX_STEP = 2.5   # one step counts as at most this many frames of motion (a cut inside the clip)
 CADENCE_HOLD = 0.2       # a step below this share of the clip's speed is a held frame (left out, rebuilt)
+CADENCE_CATCHUP = 1.6    # with the source scene known: a hold counts only if a step within CADENCE_LOOKAHEAD after it
+                         # moves this many times as far as the source does there (the model catching up)
+CADENCE_LOOKAHEAD = 3
 
 
-def _cadence(images):
+def _steps(images, w=160):
+    """Mean grey change (0-255) between neighbouring frames, at w pixels wide."""
+    h = max(1, int(round(images.shape[1] * w / images.shape[2])))
+    g = torch.nn.functional.interpolate(images.movedim(-1, 1).float().mean(1, keepdim=True), size=(h, w),
+                                        mode="area")[:, 0] * 255
+    return (g[1:] - g[:-1]).abs().mean(dim=(1, 2))
+
+
+def _source_explains(d, held, source, scene_times):
+    """The held frames that are really the model holding: a hold followed by a catch-up the source scene does not
+    have. A model that copies the source's timing frame for frame can pause where the source moves slowly and then
+    follow a fast move of the source; measured against the clip's own speed that looks like freeze-then-jump, but
+    measured against the source it is no hold, and re-spacing the clip for it would put made-up frames across the
+    fast move. Holds the source cannot judge (no motion to compare) are kept."""
+    n = source.shape[0]
+    if n < 2:
+        return held
+    ds = _steps(source).double().cpu().numpy()
+    cum = np.concatenate([[0.0], np.cumsum(ds)])
+    t = np.asarray(scene_times, dtype=np.float64)
+    valid = (t[1:] <= n - 1 + 1e-6) & (t[:-1] >= -1e-6)
+    exp = np.interp(t[1:], np.arange(n), cum) - np.interp(t[:-1], np.arange(n), cum)
+    dd = d.double().cpu().numpy()
+    if valid.sum() < 4 or np.median(exp[valid]) <= 0:
+        return held
+    level = np.median(dd[valid]) / np.median(exp[valid])  # the clip's contrast against the source's
+    keep = []
+    for f in held:
+        look = [j for j in range(f + 1, min(f + 1 + CADENCE_LOOKAHEAD, len(dd))) if valid[j]]
+        if not look or any(dd[j] >= CADENCE_CATCHUP * max(level * exp[j], CADENCE_MIN_MOTION / 2) for j in look):
+            keep.append(f)
+    return keep
+
+
+def _cadence(images, source=None, scene_times=None):
     """Where each frame of a clip really sits in time, in frames, from how far the picture moves at each step.
 
     Video models do not always space their frames evenly: Wan 3.0 freezes for two or three frames and then jumps
     ahead, in the same places in every clip. Measured against the clip's own speed around it, a step that moves
     half as far counts as half a frame, a held frame as none; the total length is kept. Still parts keep their
-    timing, and a clip that never holds a frame is left as it is. Returns (times, held frames).
+    timing, and a clip that never holds a frame is left as it is. With the source scene and the scene time of each
+    clip frame, a hold counts only when the clip then catches up more than the source moves (_source_explains),
+    so a clip that follows the source frame for frame is left as it is. Returns (times, held frames).
     """
     m = images.shape[0]
     if m < 4:
         return list(range(m)), []
-    w = 160
-    h = max(1, int(round(images.shape[1] * w / images.shape[2])))
-    g = torch.nn.functional.interpolate(images.movedim(-1, 1).float().mean(1, keepdim=True), size=(h, w),
-                                        mode="area")[:, 0] * 255
-    d = (g[1:] - g[:-1]).abs().mean(dim=(1, 2))
+    d = _steps(images)
     inc = []
     for i in range(len(d)):
         speed = float(d[max(0, i - CADENCE_WINDOW):i + CADENCE_WINDOW + 1].median())
         inc.append(1.0 if speed < CADENCE_MIN_MOTION else min(float(d[i]) / speed, CADENCE_MAX_STEP))
     held = [i + 1 for i, x in enumerate(inc) if x < CADENCE_HOLD]
+    if held and source is not None and scene_times is not None:
+        held = _source_explains(d, [f - 1 for f in held], source, scene_times)
+        held = [f + 1 for f in held]
     if not held:  # evenly spaced (a clip that never holds a frame): keep every frame as it is
         return list(range(m)), []
     total = sum(inc)
@@ -1329,7 +1368,7 @@ def _retime(images, positions, times=None, keep=None):
     return torch.stack(out), ", ".join(notes)
 
 
-def _fit(images, n, height, width, index, fps, src_fps, mode):
+def _fit(images, n, height, width, index, fps, src_fps, mode, source=None):
     """A replacement as n frames of height x width at fps (area/bicubic resize).
 
     time: frame k of the scene shows the replacement at the same time from its start.
@@ -1352,7 +1391,11 @@ def _fit(images, n, height, width, index, fps, src_fps, mode):
         pos = (torch.arange(n, dtype=torch.float64) + 0.5) * m / n - 0.5
         if m != n:
             note.append(f"{m}->{n} frames stretched")
-    times, held = _cadence(images)
+    if mode == "time":
+        scene_times = torch.arange(m, dtype=torch.float64) / ratio
+    else:
+        scene_times = (torch.arange(m, dtype=torch.float64) + 0.5) * n / m - 0.5
+    times, held = _cadence(images, source, scene_times.tolist())
     if held:
         note.append(f"{len(held)} held frames rebuilt")
     held = set(held)
